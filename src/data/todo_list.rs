@@ -1,17 +1,18 @@
-use std::collections::{hash_map, HashMap};
+use std::collections::BTreeMap;
 
-use sqlx::{sqlite::SqliteRow, FromRow, Row};
-use tracing::warn;
+use dioxus::prelude::*;
+use futures_lite::StreamExt;
+use sqlx::{FromRow, Row, Sqlite, sqlite::SqliteRow};
 
-#[derive(Debug, Clone, Default)]
+use crate::data::db::AppDb;
+
 pub struct TodoList {
-    slots: Vec<Option<TodoItem>>,
-    empty_slot_indices: Vec<usize>,
-    item_indices_by_id: HashMap<TodoItemId, usize>,
+    items: BTreeMap<TodoItemId, TodoItem>,
     next_id: TodoItemId,
+    db: AppDb,
 }
 
-pub type TodoItemId = u64;
+pub type TodoItemId = u32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
@@ -21,72 +22,164 @@ pub struct TodoItem {
 }
 
 impl TodoList {
-    pub fn new() -> Self {
-        Default::default()
-    }
+    pub async fn from_db(db: AppDb) -> Result<Self> {
+        let items = sqlx::query_as::<Sqlite, TodoItem>(
+            "
+CREATE TABLE IF NOT EXISTS todo_items (
+    id INTEGER PRIMARY KEY,
+    description TEXT NOT NULL,
+    completed INTEGER NOT NULL
+);
+SELECT * FROM todo_items;
+            ",
+        )
+        .fetch(&*db)
+        .map(|item| item.map(|item| (item.id, item)))
+        .try_collect()
+        .await?;
 
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            slots: Vec::with_capacity(capacity),
-            empty_slot_indices: vec![],
-            item_indices_by_id: HashMap::with_capacity(capacity),
-            next_id: 0,
-        }
-    }
+        let (next_id,) = sqlx::query_as::<Sqlite, (TodoItemId,)>(
+            "
+CREATE TABLE IF NOT EXISTS todo_list_meta (
+    next_id INTEGER NOT NULL
+);
+INSERT INTO todo_list_meta (next_id)
+SELECT (0)
+WHERE NOT EXISTS (SELECT * FROM todo_list_meta);
+SELECT next_id FROM todo_list_meta;
+            ",
+        )
+        .fetch_one(&*db)
+        .await?;
 
-    pub fn from_items(items: impl IntoIterator<Item = TodoItem>, next_id: u64) -> Self {
-        let items = items.into_iter();
-        let mut this = Self::with_capacity(items.size_hint().0);
-        for item in items {
-            this.insert(item);
-        }
-        this.next_id = this.next_id.max(next_id);
-        this
-    }
-
-    pub fn next_id(&self) -> u64 {
-        self.next_id
-    }
-
-    pub fn insert(&mut self, item: TodoItem) {
-        if self.next_id <= item.id {
-            self.next_id = self.next_id.checked_add(1).unwrap_or_else(|| {
-                warn!("To-Do item IDs wrapped-around (please report)");
-                0
-            });
-        }
-
-        match self.item_indices_by_id.entry(item.id) {
-            hash_map::Entry::Vacant(vacant) => {
-                let idx = match self.empty_slot_indices.pop() {
-                    Some(idx) => {
-                        self.slots[idx] = Some(item);
-                        idx
-                    }
-                    None => {
-                        let idx = self.slots.len();
-                        self.slots.push(Some(item));
-                        idx
-                    }
-                };
-                vacant.insert(idx);
-            }
-            hash_map::Entry::Occupied(id) => {
-                self.slots[*id.get()] = Some(item);
-            }
-        }
-    }
-
-    pub fn remove(&mut self, id: TodoItemId) {
-        let idx = self.item_indices_by_id.remove(&id).unwrap_or_else(|| {
-            panic!("no To-Do List item with id {id}");
-        });
-        self.empty_slot_indices.push(idx);
-        self.slots[idx] = None;
+        Ok(Self { items, next_id, db })
     }
 
     pub fn items(&self) -> impl Iterator<Item = &TodoItem> {
-        self.slots.iter().flatten()
+        self.items.values()
+    }
+
+    pub fn next_id(&self) -> TodoItemId {
+        self.next_id
+    }
+}
+
+pub trait TodoListWritableExt {
+    fn insert(self, item: TodoItem) -> impl Future<Output = Result<()>>;
+
+    fn update_completed(self, id: TodoItemId, completed: bool) -> impl Future<Output = Result<()>>;
+
+    fn update_description(
+        self,
+        id: TodoItemId,
+        description: String,
+    ) -> impl Future<Output = Result<()>>;
+
+    fn delete(self, item_id: TodoItemId) -> impl Future<Output = Result<()>>;
+}
+
+impl<W: Writable<Target = TodoList>> TodoListWritableExt for W {
+    async fn insert(mut self, item: TodoItem) -> Result<()> {
+        {
+            let lock = self.read();
+            if lock.next_id <= item.id {
+                let next_id = item.id.checked_add(1).unwrap_or_else(|| {
+                    warn!("to-do item IDs wrapped around to 0");
+                    0
+                });
+
+                let db = lock.db.clone();
+                drop(lock);
+                sqlx::query(
+                    "
+UPDATE todo_list_meta SET next_id = ?;
+                    ",
+                )
+                .bind(next_id)
+                .execute(&*db)
+                .await?;
+
+                self.write().next_id = next_id;
+            }
+        };
+
+        let db = self.read().db.clone();
+        sqlx::query(
+            "
+INSERT INTO todo_items (id, description, completed)
+VALUES (?, ?, ?);
+            ",
+        )
+        .bind(item.id)
+        .bind(&item.description)
+        .bind(item.completed)
+        .execute(&*db)
+        .await?;
+
+        self.write().items.insert(item.id, item);
+
+        Ok(())
+    }
+
+    async fn update_completed(mut self, id: TodoItemId, completed: bool) -> Result<()> {
+        let db = self.read().db.clone();
+        sqlx::query(
+            "
+UPDATE todo_items SET, completed = ? WHERE id = ?;
+                ",
+        )
+        .bind(completed)
+        .bind(id)
+        .execute(&*db)
+        .await?;
+
+        self.write()
+            .items
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("no to-do item with id {}", id))
+            .completed = completed;
+
+        Ok(())
+    }
+
+    async fn update_description(mut self, id: TodoItemId, description: String) -> Result<()> {
+        let db = self.read().db.clone();
+        sqlx::query(
+            "
+UPDATE todo_items SET description = ? WHERE id = ?;
+                ",
+        )
+        .bind(&description)
+        .bind(id)
+        .execute(&*db)
+        .await?;
+
+        self.write()
+            .items
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("no to-do item with id {}", id))
+            .description = description;
+
+        Ok(())
+    }
+
+    async fn delete(mut self, item_id: TodoItemId) -> Result<()> {
+        let db = self.read().db.clone();
+        sqlx::query(
+            "
+DELETE FROM todo_items WHERE id = ?;
+            ",
+        )
+        .bind(item_id)
+        .execute(&*db)
+        .await?;
+
+        self.write()
+            .items
+            .remove(&item_id)
+            .unwrap_or_else(|| panic!("no to-do item with id {}", item_id));
+
+        Ok(())
     }
 }
 

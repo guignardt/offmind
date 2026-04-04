@@ -1,22 +1,56 @@
-use dioxus::prelude::*;
+use dioxus::{core::SuperInto, prelude::*};
 
-use crate::data;
-
-struct EditingTodoItemId(Option<data::TodoItemId>);
+use crate::data::{
+    db::AppDb,
+    todo_list::{TodoItem, TodoItemId, TodoList, TodoListWritableExt},
+};
 
 #[component]
-pub fn TodoList() -> Element {
-    let todo_list = consume_context::<Signal<data::TodoList>>();
-    let editing_item_id = use_signal(|| EditingTodoItemId(None));
-    use_context_provider(|| editing_item_id);
-    let item_rsx = move |item: &data::TodoItem| {
-        if editing_item_id.read().0.is_some_and(|id| item.id == id) {
-            rsx! {
-                EditingTodoItem { item: item.clone() }
-            }
-        } else {
-            rsx! {
-                TodoItem { item: item.clone() }
+pub fn TodoListUi() -> Element {
+    let db = consume_context::<AppDb>();
+    let todo_list = use_signal(|| {
+        futures_lite::future::block_on(TodoList::from_db(db))
+            .expect("failed to read to-do list from database")
+    });
+
+    let mut editing_item_id_signal = use_signal::<Option<TodoItemId>>(|| None);
+    let editing_item_id = editing_item_id_signal();
+
+    let todo_item = |item: TodoItem| {
+        let on_set_completed = move |completed| async move {
+            todo_list
+                .update_completed(item.id, completed)
+                .await
+                .unwrap_or_else(|err| {
+                    error!("failed to update to-do item with ID {}: {err}", item.id)
+                });
+        };
+
+        let on_set_description = (editing_item_id == Some(item.id)).then_some(
+            (move |description| async move {
+                todo_list
+                    .update_description(item.id, description)
+                    .await
+                    .unwrap_or_else(|err| {
+                        error!("failed to update to-do item with ID {}: {err}", item.id)
+                    });
+            })
+            .super_into(),
+        );
+
+        let on_set_editing = move |editing: bool| {
+            editing_item_id_signal.set(editing.then_some(item.id));
+        };
+
+        let on_delete = move || todo_list.delete(item.id);
+
+        rsx! {
+            TodoItemUi {
+                item,
+                on_set_completed,
+                on_set_description,
+                on_set_editing,
+                on_delete,
             }
         }
     };
@@ -26,112 +60,72 @@ pub fn TodoList() -> Element {
             h1 { "To-Do" }
             div {
                 for item in todo_list.read().items() {
-                    {item_rsx(item)}
+                    {todo_item(item.clone())}
                 }
             }
-            NewTodoItem {}
+            NewTodoItem {
+                on_new_todo_item: move || async move {
+                    let id = todo_list.read().next_id();
+                    let item = TodoItem {
+                        id,
+                        description: "".to_string(),
+                        completed: false,
+                    };
+                    if let Err(err) = todo_list.insert(item).await {
+                        error!("failed to create new to-do item: {err}");
+                        return;
+                    }
+                    editing_item_id_signal.set(Some(id));
+                },
+            }
         }
     }
 }
 
 #[component]
-pub fn TodoItem(item: data::TodoItem) -> Element {
-    let mut todo_list = consume_context::<Signal<data::TodoList>>();
-    let mut editing_item_id = use_context::<Signal<EditingTodoItemId>>();
-
-    let on_complete = {
-        let item = item.clone();
-        move |value: Event<FormData>| {
-            let item = data::TodoItem {
-                completed: value.checked(),
-                ..item.clone()
-            };
-            todo_list.write().insert(item);
-        }
-    };
-
-    let on_edit = move |_| {
-        editing_item_id.set(EditingTodoItemId(Some(item.id)));
-    };
-
-    let on_delete = move |_| {
-        todo_list.write().remove(item.id);
+fn TodoItemUi(
+    item: TodoItem,
+    on_set_completed: Callback<bool>,
+    on_set_editing: Callback<bool>,
+    on_set_description: Option<Callback<String>>,
+    on_delete: Callback,
+) -> Element {
+    info!("{}", &item.description);
+    let description_and_edit_button = match on_set_description {
+        None => rsx! {
+            {item.description}
+            button { onclick: move |_| on_set_editing(true), "Edit" }
+        },
+        Some(cb) => rsx! {
+            input {
+                r#type: "text",
+                oninput: move |value| {
+                    info!("Inputted something");
+                    cb(value.value())
+                },
+                onfocusout: move |_| on_set_editing(false),
+                {item.description}
+            }
+            button { onclick: move |_| on_set_editing(false), "Done" }
+        },
     };
 
     rsx! {
         div { key: "todo_item_{item.id}",
             input {
-                oninput: on_complete,
+                oninput: move |v| on_set_completed(v.checked()),
                 r#type: "checkbox",
                 checked: item.completed,
             }
-            {item.description}
-            button { onclick: on_edit, "Edit" }
-            button { onclick: on_delete, "Delete" }
+            {description_and_edit_button}
+            button { onclick: move |_| on_delete(()), "Delete" }
         }
     }
 }
 
 #[component]
-pub fn EditingTodoItem(item: data::TodoItem) -> Element {
-    let mut todo_list = consume_context::<Signal<data::TodoList>>();
-    let mut editing_item_id = consume_context::<Signal<EditingTodoItemId>>();
-
-    let on_complete = {
-        let item = item.clone();
-        move |value: Event<FormData>| {
-            let item = data::TodoItem {
-                completed: value.checked(),
-                ..item.clone()
-            };
-            todo_list.write().insert(item);
-        }
-    };
-
-    let on_edit = move |value: Event<FormData>| {
-        let item = data::TodoItem {
-            description: value.value(),
-            ..item
-        };
-        todo_list.write().insert(item);
-    };
-
-    let on_done = move |_| {
-        editing_item_id.set(EditingTodoItemId(None));
-    };
-
-    let on_delete = move |_| {
-        todo_list.write().remove(item.id);
-    };
-
+fn NewTodoItem(on_new_todo_item: Callback) -> Element {
     rsx! {
-        div { key: "todo_item_{item.id}",
-            input { oninput: on_complete, r#type: "checkbox" }
-            input { r#type: "text", oninput: on_edit, {item.description} }
-            button { onclick: on_done, "Done" }
-            button { onclick: on_delete, "Delete" }
-        }
-    }
-}
-
-#[component]
-pub fn NewTodoItem() -> Element {
-    let mut todo_list = consume_context::<Signal<data::TodoList>>();
-    let mut editing_item_id = consume_context::<Signal<EditingTodoItemId>>();
-
-    let onclick = move |_| {
-        let mut todo_list = todo_list.write();
-        let item = data::TodoItem {
-            id: todo_list.next_id(),
-            description: "New To-Do Item".to_string(),
-            completed: false,
-        };
-        info!("{}", item.id);
-        editing_item_id.set(EditingTodoItemId(Some(item.id)));
-        todo_list.insert(item);
-    };
-
-    rsx! {
-        button { onclick, "+" }
+        button { onclick: move |_| on_new_todo_item(()), "Add" }
     }
 }

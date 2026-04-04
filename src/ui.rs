@@ -1,8 +1,9 @@
 use dioxus::prelude::*;
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
 use crate::{
-    data,
-    ui::{calendar::Calendar, journal::Journal, todo_list::TodoList},
+    data::db::AppDb,
+    ui::{calendar::Calendar, journal::Journal, todo_list::TodoListUi},
 };
 
 mod calendar;
@@ -23,8 +24,15 @@ enum ActivePanel {
 
 #[component]
 fn App() -> Element {
-    let todo_list = use_signal(data::TodoList::new);
-    use_context_provider(|| todo_list);
+    // open db
+    use_context_provider::<AppDb>(|| {
+        let options = SqliteConnectOptions::new()
+            .filename("data.db")
+            .create_if_missing(true);
+        let db = futures_lite::future::block_on(SqlitePool::connect_with(options))
+            .expect("failed to connect to database");
+        AppDb::new(db)
+    });
 
     rsx! {
         document::Stylesheet { href: CSS }
@@ -38,7 +46,7 @@ fn Page() -> Element {
     let active_panel = use_context_provider(|| active_panel);
     let content = match *active_panel.read() {
         Some(ActivePanel::ToDoList) => rsx! {
-            TodoList {}
+            TodoListUi {}
         },
         Some(ActivePanel::Journal) => rsx! {
             Journal {}
